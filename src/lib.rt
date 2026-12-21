@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-tar`: POSIX.1-1988 / UStar 512-byte `.tar` archive builder and reader
+//! with octal header checksum verification and strict zip-slip path sanitization.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const TAR_BLOCK_SIZE: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TarError {
+    TruncatedArchive,
+    InvalidOctalField,
+    InvalidUtf8Path,
+    PathTooLong,
+    UnsafeArchivePath,
+    ChecksumMismatch { expected: u32, actual: u32 },
+    UnsupportedEntryType(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TarEntryKind {
+    RegularFile,
+    Directory,
+    Symlink { target: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TarEntry {
+    pub path: String,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime: u64,
+    pub kind: TarEntryKind,
+    pub data: Vec<u8>,
+}
+
+/// Validates and normalizes an archive-relative path, rejecting absolute paths, NUL bytes,
+/// Windows drive prefixes, and `..` parent traversal segments (Zip-Slip protection).
+pub fn sanitize_archive_path(raw: &str) -> Result<String, TarError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(TarError::UnsafeArchivePath);
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(TarError::UnsafeArchivePath);
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(TarError::UnsafeArchivePath);
+    }
+
+    let mut clean_segs: Vec<&str> = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(TarError::UnsafeArchivePath);
+        }
+        clean_segs.push(seg);
+    }
+    if clean_segs.is_empty() {
+        return Err(TarError::UnsafeArchivePath);
+    }
+    Ok(clean_segs.join("/"))
+}
+
+fn compute_header_checksums(block: &[u8; TAR_BLOCK_SIZE]) -> (u32, i32) {
+    let mut unsigned_sum = 0u32;
+    let mut signed_sum = 0i32;
+    for (idx, &b) in block.iter().enumerate() {
+        let effective = if (148..156).contains(&idx) { b' ' } else { b };
+        unsigned_sum += effective as u32;
+        signed_sum += (effective as i8) as i32;
+    }
+    (unsigned_sum, signed_sum)
+}
+
+fn write_octal(dst: &mut [u8], val: u64) -> Result<(), TarError> {
+    if dst.len() < 2 {
+        return Err(TarError::InvalidOctalField);
+    }
+    let digits_cap = dst.len() - 1;
+    let formatted = format!("{:0width$o}", val, width = digits_cap);
+    if formatted.len() > digits_cap {
+        return Err(TarError::InvalidOctalField);
+    }
+    dst[..digits_cap].copy_from_slice(formatted.as_bytes());
+    dst[digits_cap] = 0;
+    Ok(())
+}
+
+fn parse_octal(src: &[u8]) -> Result<u64, TarError> {
+    let end = src.iter().position(|&b| b == 0).unwrap_or(src.len());
+    let trimmed = core::str::from_utf8(&src[..end])
+        .map_err(|_| TarError::InvalidOctalField)?
+        .trim_matches(|c: char| c == ' ' || c == '\0');
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(trimmed, 8).map_err(|_| TarError::InvalidOctalField)
+}
+
+fn extract_c_str(src: &[u8]) -> Result<&str, TarError> {
+    let end = src.iter().position(|&b| b == 0).unwrap_or(src.len());
+    core::str::from_utf8(&src[..end]).map_err(|_| TarError::InvalidUtf8Path)
+}
+
+fn split_ustar_path(path: &str) -> Result<(&str, &str), TarError> {
+    if path.len() <= 100 {
+        return Ok(("", path));
+    }
+    if path.len() > 256 {
+        return Err(TarError::PathTooLong);
+    }
+    // Find a `/` split point such that `prefix <= 155` and `name <= 100`
+    for (idx, ch) in path.char_indices() {
+        if ch == '/' {
+            let prefix = &path[..idx];
+            let name = &path[idx + 1..];
+            if !prefix.is_empty() && prefix.len() <= 155 && !name.is_empty() && name.len() <= 100 {
+                return Ok((prefix, name));
+            }
+        }
+    }
+    Err(TarError::PathTooLong)
+}
+
+// ---------------------------------------------------------------------------
+// TarBuilder
+// ---------------------------------------------------------------------------
+
+pub struct TarBuilder {
+    buf: Vec<u8>,
+}
+
+impl TarBuilder {
+    pub fn new() -> TarBuilder {
+        TarBuilder { buf: Vec::new() }
+    }
+
+    pub fn add_file(
+        &mut self,
+        path: &str,
+        mode: u32,
+        mtime: u64,
+        data: &[u8],
+    ) -> Result<(), TarError> {
+        let clean = sanitize_archive_path(path)?;
+        self.write_entry(&clean, mode, 0, 0, mtime, b'0', "", data)
+    }
+
+    pub fn add_directory(&mut self, path: &str, mode: u32, mtime: u64) -> Result<(), TarError> {
+        let mut clean = sanitize_archive_path(path)?;
+        clean.push('/');
+        self.write_entry(&clean, mode, 0, 0, mtime, b'5', "", &[])
+    }
+
+    pub fn add_symlink(
+        &mut self,
+        path: &str,
+        target: &str,
+        mtime: u64,
+    ) -> Result<(), TarError> {
+        let clean = sanitize_archive_path(path)?;
+        let clean_target = sanitize_archive_path(target)?;
+        if clean_target.len() > 100 {
+            return Err(TarError::PathTooLong);
+        }
+        self.write_entry(&clean, 0o777, 0, 0, mtime, b'2', &clean_target, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_entry(
+        &mut self,
+        path: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        mtime: u64,
+        typeflag: u8,
+        linkname: &str,
+        data: &[u8],
+    ) -> Result<(), TarError> {
+        let (prefix, name) = split_ustar_path(path)?;
+        let mut hdr = [0u8; TAR_BLOCK_SIZE];
+
+        hdr[0..name.len()].copy_from_slice(name.as_bytes());
+        write_octal(&mut hdr[100..108], (mode & 0o7777) as u64)?;
+        write_octal(&mut hdr[108..116], uid as u64)?;
+        write_octal(&mut hdr[116..124], gid as u64)?;
+        write_octal(&mut hdr[124..136], data.len() as u64)?;
+        write_octal(&mut hdr[136..148], mtime)?;
+        hdr[148..156].fill(b' ');
+        hdr[156] = typeflag;
+
+        if !linkname.is_empty() {
+            hdr[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        }
+
+        // UStar magic ("ustar\0") + version ("00")
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+
+        if !prefix.is_empty() {
+            hdr[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+        }
+
+        let (cksum, _) = compute_header_checksums(&hdr);
+        // Traditional UStar checksum format: 6 octal digits + NUL + space
+        let ck_str = format!("{:06o}", cksum);
+        hdr[148..154].copy_from_slice(ck_str.as_bytes());
+        hdr[154] = 0;
+        hdr[155] = b' ';
+
+        self.buf.extend_from_slice(&hdr);
+        if !data.is_empty() {
+            self.buf.extend_from_slice(data);
+            let rem = data.len() % TAR_BLOCK_SIZE;
+            if rem != 0 {
+                let pad = TAR_BLOCK_SIZE - rem;
+                self.buf.resize(self.buf.len() + pad, 0u8);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        // Two 512-byte zero blocks mark end-of-archive per POSIX.1-1988
+        self.buf.resize(self.buf.len() + TAR_BLOCK_SIZE * 2, 0u8);
+        self.buf
+    }
+}
+
+impl Default for TarBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TarArchive Reader
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TarArchive {
+    pub entries: Vec<TarEntry>,
+}
+
+impl TarArchive {
+    pub fn parse(bytes: &[u8]) -> Result<TarArchive, TarError> {
+        let mut entries = Vec::new();
+        let mut offset = 0usize;
+
+        while offset < bytes.len() {
+            if offset + TAR_BLOCK_SIZE > bytes.len() {
+                return Err(TarError::TruncatedArchive);
+            }
+            let mut hdr = [0u8; TAR_BLOCK_SIZE];
+            hdr.copy_from_slice(&bytes[offset..offset + TAR_BLOCK_SIZE]);
+            offset += TAR_BLOCK_SIZE;
+
+            // All-zero block signals end of archive
+            if hdr.iter().all(|&b| b == 0) {
+                break;
+            }
+
+            let expected_ck = parse_octal(&hdr[148..156])? as u32;
+            let (unsigned_ck, signed_ck) = compute_header_checksums(&hdr);
+            if expected_ck != unsigned_ck && (expected_ck as i32) != signed_ck {
+                return Err(TarError::ChecksumMismatch {
+                    expected: expected_ck,
+                    actual: unsigned_ck,
+                });
+            }
+
+            let name = extract_c_str(&hdr[0..100])?;
+            let is_ustar = hdr[257..262] == *b"ustar";
+            let prefix = if is_ustar {
+                extract_c_str(&hdr[345..500])?
+            } else {
+                ""
+            };
+            let combined_raw = if prefix.is_empty() {
+                String::from(name)
+            } else {
+                format!("{}/{}", prefix, name)
+            };
+            let clean_path = sanitize_archive_path(&combined_raw)?;
+
+            let mode = parse_octal(&hdr[100..108])? as u32;
+            let uid = parse_octal(&hdr[108..116])? as u32;
+            let gid = parse_octal(&hdr[116..124])? as u32;
+            let size = parse_octal(&hdr[124..136])? as usize;
+            let mtime = parse_octal(&hdr[136..148])?;
+            let typeflag = hdr[156];
+
+            if offset.checked_add(size).is_none_or(|end| end > bytes.len()) {
+                return Err(TarError::TruncatedArchive);
+            }
+            let payload = bytes[offset..offset + size].to_vec();
+            let padded = if size % TAR_BLOCK_SIZE == 0 {
+                size
+            } else {
+                size + (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE))
+            };
+            if offset.checked_add(padded).is_none_or(|end| end > bytes.len()) {
+                return Err(TarError::TruncatedArchive);
+            }
+            offset += padded;
+
+            let kind = match typeflag {
+                0 | b'0' => TarEntryKind::RegularFile,
+                b'5' => TarEntryKind::Directory,
+                b'2' => {
+                    let raw_target = extract_c_str(&hdr[157..257])?;
+                    let clean_target = sanitize_archive_path(raw_target)?;
+                    TarEntryKind::Symlink {
+                        target: clean_target,
+                    }
+                }
+                // Skip PAX extended metadata headers transparently if present
+                b'x' | b'g' => continue,
+                other => return Err(TarError::UnsupportedEntryType(other)),
+            };
+
+            entries.push(TarEntry {
+                path: clean_path,
+                mode,
+                uid,
+                gid,
+                mtime,
+                kind,
+                data: payload,
+            });
+        }
+
+        Ok(TarArchive { entries })
+    }
+
+    pub fn get(&self, path: &str) -> Option<&TarEntry> {
+        self.entries.iter().find(|e| e.path == path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TAR_BLOCK_SIZE, TarArchive, TarBuilder, TarEntryKind, TarError, compute_header_checksums,
+        sanitize_archive_path,
+    };
+
+    #[test]
+    fn ustar_builder_and_reader_roundtrip_with_long_prefix_and_symlinks() {
+        let mut builder = TarBuilder::new();
+        builder.add_directory("pkg/nested", 0o755, 1_797_836_000).unwrap();
+        builder
+            .add_file("pkg/README.md", 0o644, 1_797_836_001, b"# Hello Tar\n")
+            .unwrap();
+
+        // Long path (> 100 chars) exercising UStar prefix + name split
+        let long_dir = "deeply/nested/archive/directory/hierarchy/for/testing/ustar/prefix/splitting/across/hundred/character";
+        let long_path = format!("{}/manifest.json", long_dir);
+        assert!(long_path.len() > 110);
+        builder
+            .add_file(&long_path, 0o600, 1_797_836_002, b"{\"version\":1}")
+            .unwrap();
+        builder
+            .add_symlink("pkg/current", "pkg/README.md", 1_797_836_003)
+            .unwrap();
+
+        let archive_bytes = builder.finish();
+        assert_eq!(archive_bytes.len() % TAR_BLOCK_SIZE, 0);
+
+        let parsed = TarArchive::parse(&archive_bytes).unwrap();
+        assert_eq!(parsed.entries.len(), 4);
+        assert_eq!(parsed.entries[0].kind, TarEntryKind::Directory);
+        assert_eq!(parsed.entries[0].path, "pkg/nested");
+        assert_eq!(
+            parsed.get("pkg/README.md").unwrap().data,
+            b"# Hello Tar\n"
+        );
+        assert_eq!(
+            parsed.get(&long_path).unwrap().data,
+            b"{\"version\":1}"
+        );
+        assert_eq!(
+            parsed.get("pkg/current").unwrap().kind,
+            TarEntryKind::Symlink {
+                target: std::string::String::from("pkg/README.md")
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_zip_slip_path_traversal_and_header_checksum_corruption() {
+        assert_eq!(
+            sanitize_archive_path("../etc/passwd"),
+            Err(TarError::UnsafeArchivePath)
+        );
+        assert_eq!(
+            sanitize_archive_path("/etc/shadow"),
+            Err(TarError::UnsafeArchivePath)
+        );
+        assert_eq!(
+            sanitize_archive_path("a/b/../../.."),
+            Err(TarError::UnsafeArchivePath)
+        );
+
+        // Craft a raw header with `../evil` and valid checksum to verify TarArchive::parse also blocks it!
+        let mut hdr = [0u8; TAR_BLOCK_SIZE];
+        hdr[0..7].copy_from_slice(b"../evil");
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        hdr[124..136].copy_from_slice(b"00000000000\0");
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        let (ck, _) = compute_header_checksums(&hdr);
+        hdr[148..154].copy_from_slice(format!("{:06o}", ck).as_bytes());
+        hdr[154] = 0;
+        hdr[155] = b' ';
+
+        let mut malicious = hdr.to_vec();
+        malicious.resize(TAR_BLOCK_SIZE * 3, 0);
+        assert_eq!(
+            TarArchive::parse(&malicious),
+            Err(TarError::UnsafeArchivePath)
+        );
+
+        // Corrupt a byte -> ChecksumMismatch
+        malicious[0] = b'a';
+        assert!(matches!(
+            TarArchive::parse(&malicious),
+            Err(TarError::ChecksumMismatch { .. })
+        ));
+    }
+}

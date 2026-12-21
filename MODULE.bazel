@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-tar: POSIX.1-1988 / UStar 512-byte .tar archive builder & reader with zip-slip path sanitization."""
+
+module(
+    name = "rattle_tar",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
